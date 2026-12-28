@@ -3,6 +3,7 @@ import os
 import sqlite3
 import secrets
 import re
+import json
 from datetime import date
 from functools import wraps
 
@@ -144,9 +145,12 @@ def get_user():
     uid = session.get("uid")
     if not uid:
         return None
-    return db().execute(
-        "SELECT * FROM users WHERE id=?", (uid,)
+    user = db().execute(
+        "SELECT * FROM users WHERE id=? AND COALESCE(disabled,0)=0", (uid,)
     ).fetchone()
+    if user is None:
+        session.pop("uid", None)
+    return user
 
 
 @app.before_request
@@ -261,6 +265,13 @@ table{font-size:11px}th,td{padding:8px}
 <a href="{{ url_for('dashboard') }}">داشبورد</a>
 <a href="{{ url_for('classrooms') }}">کلاس آنلاین</a>
 <a href="{{ url_for('exam_home') }}">آزمون‌ها</a>
+{% if user.role == 'teacher' %}
+<a href="{{ url_for('teacher_subjects_page') }}">درس‌های من</a>
+<a href="{{ url_for('teacher_exam_question') }}">ثبت سؤال</a>
+{% endif %}
+{% if user.role in ('admin','teacher','supervisor') %}<a href="{{ url_for('subject_rooms_page') }}">کانال‌های درسی</a>{% endif %}
+{% if user.role in ('admin','teacher','supervisor','student') %}<a href="{{ url_for('private_messages') }}">پیام خصوصی</a>{% endif %}
+{% if user.role == 'admin' %}<a href="{{ url_for('users') }}">مدیریت کاربران</a>{% endif %}
 <a href="{{ url_for('change_password') }}">تغییر رمز</a>
 <a href="{{ url_for('logout') }}">خروج</a>
 {% else %}
@@ -312,7 +323,7 @@ def login():
         password = request.form.get("password", "")
         phone = normalize_phone(request.form.get("phone", ""))
         u = db().execute(
-            "SELECT * FROM users WHERE username=?", (username,)
+            "SELECT * FROM users WHERE username=? AND COALESCE(disabled,0)=0", (username,)
         ).fetchone()
 
         if u and phone and check_password_hash(u["password"], password) and (not u["phone"] or u["phone"] == phone):
@@ -465,12 +476,15 @@ def users():
     <button>ایجاد حساب</button>
     </form></div>
     <div class="card"><h2>فهرست کاربران</h2>
-    <table><tr><th>شناسه</th><th>نام</th><th>نام کاربری</th><th>شماره موبایل</th><th>نقش</th><th>پایه/کلاس</th><th>دانش‌آموز مرتبط</th></tr>
+    <table><tr><th>شناسه</th><th>نام</th><th>نام کاربری</th><th>شماره موبایل</th><th>نقش</th><th>پایه/کلاس</th><th>دانش‌آموز مرتبط</th><th>وضعیت/عملیات</th></tr>
     {% for u in all_users %}
     <tr><td>{{ u.id }}</td><td>{{ u.full_name }}</td>
     <td>{{ u.username }}</td><td dir="ltr">{{ u.phone or "ثبت نشده" }}</td><td>{{ roles[u.role] }}</td>
     <td>{{ (u.grade|string if u.grade else '—') }} {{ ('کلاس '+u.section) if u.section else '' }}</td>
-    <td>{{ u.student_name or '—' }}</td></tr>
+    <td>{{ u.student_name or '—' }}</td><td>
+    {% if u.disabled %}<span>غیرفعال</span><form method="post" action="{{ url_for('enable_user', user_id=u.id) }}"><input type="hidden" name="csrf" value="{{ csrf }}"><button>فعال‌سازی</button></form>
+    {% else %}<span>فعال</span>{% if u.role != 'admin' or u.id != user.id %}<form method="post" action="{{ url_for('disable_user', user_id=u.id) }}"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="gray">غیرفعال‌سازی</button></form>{% endif %}{% endif %}
+    </td></tr>
     {% endfor %}</table></div>
     """, students=students, all_users=all_users)
 
@@ -1018,6 +1032,281 @@ def classrooms_demo():
     return render("نمایش اتاق‌ها", """<div class='card'><h2>پنج اتاق (نمایشی و فقط خواندنی)</h2>{% for r in rooms %}<p>{{r}}</p>{% endfor %}<p>برای حفظ حریم خصوصی، محتوای واقعی کلاس‌ها نمایش داده نمی‌شود.</p></div>""",rooms=[r["title"] for r in ROOMS.values()])
 
 
+# ---------------- امکانات تکمیلی آموزشی ----------------
+def init_features_db():
+    conn = sqlite3.connect(DB_PATH)
+    conn.execute("PRAGMA foreign_keys=ON")
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(users)")}
+    if "disabled" not in cols:
+        conn.execute("ALTER TABLE users ADD COLUMN disabled INTEGER NOT NULL DEFAULT 0")
+    conn.executescript("""
+    CREATE TABLE IF NOT EXISTS teacher_subjects(
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      teacher_id INTEGER NOT NULL REFERENCES users(id),
+      grade INTEGER NOT NULL CHECK(grade IN (7,8,9)),
+      subject TEXT NOT NULL,
+      UNIQUE(teacher_id,grade,subject)
+    );
+    CREATE TABLE IF NOT EXISTS subject_rooms(
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      grade INTEGER NOT NULL CHECK(grade IN (7,8,9)),
+      subject TEXT NOT NULL,
+      teacher_id INTEGER NOT NULL REFERENCES users(id),
+      helper_id INTEGER REFERENCES users(id),
+      created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+      UNIQUE(grade,subject)
+    );
+    CREATE TABLE IF NOT EXISTS subject_messages(
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      room_id INTEGER NOT NULL REFERENCES subject_rooms(id) ON DELETE CASCADE,
+      user_id INTEGER NOT NULL REFERENCES users(id),
+      body TEXT NOT NULL,
+      created_at TEXT DEFAULT CURRENT_TIMESTAMP
+    );
+    CREATE TABLE IF NOT EXISTS direct_messages(
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      sender_id INTEGER NOT NULL REFERENCES users(id),
+      receiver_id INTEGER NOT NULL REFERENCES users(id),
+      body TEXT NOT NULL,
+      created_at TEXT DEFAULT CURRENT_TIMESTAMP
+    );
+    CREATE TABLE IF NOT EXISTS assignments(
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      room_id INTEGER NOT NULL REFERENCES subject_rooms(id) ON DELETE CASCADE,
+      teacher_id INTEGER NOT NULL REFERENCES users(id),
+      title TEXT NOT NULL,
+      body TEXT NOT NULL,
+      due_date TEXT,
+      created_at TEXT DEFAULT CURRENT_TIMESTAMP
+    );
+    CREATE TABLE IF NOT EXISTS submissions(
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      assignment_id INTEGER NOT NULL REFERENCES assignments(id) ON DELETE CASCADE,
+      student_id INTEGER NOT NULL REFERENCES users(id),
+      body TEXT NOT NULL,
+      created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+      UNIQUE(assignment_id,student_id)
+    );
+    CREATE INDEX IF NOT EXISTS idx_subject_messages_room ON subject_messages(room_id,id);
+    CREATE INDEX IF NOT EXISTS idx_direct_messages_pair ON direct_messages(sender_id,receiver_id,id);
+    """)
+    conn.commit()
+    conn.close()
+
+
+def feature_room_access(user, room):
+    if not user or not room:
+        return False
+    if user["role"] in ("admin", "supervisor"):
+        return True
+    if user["role"] == "teacher":
+        return user["id"] == room["teacher_id"]
+    if user["role"] == "student":
+        return user["grade"] == room["grade"] or user["id"] == room["helper_id"]
+    return False
+
+
+def feature_room(room_id):
+    return db().execute("SELECT * FROM subject_rooms WHERE id=?", (room_id,)).fetchone()
+
+
+@app.route("/teacher/subjects", methods=["GET", "POST"])
+@login_required("teacher")
+def teacher_subjects_page():
+    u = get_user()
+    if request.method == "POST":
+        grade = request.form.get("grade", type=int)
+        subject = request.form.get("subject", "").strip()[:80]
+        if grade not in (7, 8, 9) or not subject:
+            flash("پایه یا نام درس معتبر نیست.")
+        else:
+            db().execute("INSERT OR IGNORE INTO teacher_subjects(teacher_id,grade,subject) VALUES(?,?,?)", (u["id"], grade, subject))
+            db().commit()
+            flash("درس به فهرست شما اضافه شد.")
+        return redirect(url_for("teacher_subjects_page"))
+    rows = db().execute("SELECT * FROM teacher_subjects WHERE teacher_id=? ORDER BY grade,subject", (u["id"],)).fetchall()
+    return render("درس‌های من", """<div class='card'><h2>افزودن درس و پایه</h2><form method='post'><input type='hidden' name='csrf' value='{{csrf}}'><label>پایه</label><select name='grade'><option value='7'>هفتم</option><option value='8'>هشتم</option><option value='9'>نهم</option></select><label>نام درس</label><input name='subject' maxlength='80' required><button>افزودن</button></form></div><div class='card'><h2>درس‌های ثبت‌شده</h2>{% for x in rows %}<p>پایه {{x.grade}} — {{x.subject}} <form method='post' action='{{url_for("remove_teacher_subject",subject_id=x.id)}}' style='display:inline'><input type='hidden' name='csrf' value='{{csrf}}'><button class='gray'>حذف</button></form></p>{% else %}<p>هنوز درسی ثبت نشده است.</p>{% endfor %}</div>""", rows=rows, csrf=session["csrf"])
+
+
+@app.post("/teacher/subjects/<int:subject_id>/remove")
+@login_required("teacher")
+def remove_teacher_subject(subject_id):
+    db().execute("DELETE FROM teacher_subjects WHERE id=? AND teacher_id=?", (subject_id, get_user()["id"]))
+    db().commit()
+    flash("درس حذف شد.")
+    return redirect(url_for("teacher_subjects_page"))
+
+
+@app.route("/subject-rooms", methods=["GET", "POST"])
+@login_required("admin", "teacher", "supervisor")
+def subject_rooms_page():
+    u = get_user()
+    if request.method == "POST":
+        if u["role"] == "teacher":
+            teacher_id = u["id"]
+        elif u["role"] == "admin":
+            teacher_id = request.form.get("teacher_id", type=int)
+        else:
+            abort(403)
+        grade = request.form.get("grade", type=int)
+        subject = request.form.get("subject", "").strip()[:80]
+        valid = grade in (7,8,9) and subject and teacher_id and db().execute("SELECT 1 FROM users WHERE id=? AND role='teacher' AND disabled=0", (teacher_id,)).fetchone()
+        allowed = valid and db().execute("SELECT 1 FROM teacher_subjects WHERE teacher_id=? AND grade=? AND subject=?", (teacher_id,grade,subject)).fetchone()
+        if not allowed:
+            flash("معلم باید این درس را برای همین پایه ثبت کرده باشد.")
+        else:
+            try:
+                db().execute("INSERT INTO subject_rooms(grade,subject,teacher_id) VALUES(?,?,?)", (grade,subject,teacher_id))
+                db().commit()
+                flash("کانال درسی ساخته شد.")
+            except sqlite3.IntegrityError:
+                flash("برای این درس و پایه کانال وجود دارد.")
+        return redirect(url_for("subject_rooms_page"))
+    if u["role"] == "teacher":
+        subjects = db().execute("SELECT grade,subject FROM teacher_subjects WHERE teacher_id=? ORDER BY grade,subject", (u["id"],)).fetchall()
+        rooms = db().execute("SELECT r.*,u.full_name teacher_name FROM subject_rooms r JOIN users u ON u.id=r.teacher_id WHERE r.teacher_id=? ORDER BY r.grade,r.subject", (u["id"],)).fetchall()
+    else:
+        subjects = []
+        rooms = db().execute("SELECT r.*,u.full_name teacher_name FROM subject_rooms r JOIN users u ON u.id=r.teacher_id ORDER BY r.grade,r.subject").fetchall()
+    teachers = db().execute("SELECT id,full_name FROM users WHERE role='teacher' AND disabled=0 ORDER BY full_name").fetchall()
+    return render("کانال‌های درسی", """<div class='card'><h2>ساخت کانال درسی</h2>{% if user.role=='teacher' or user.role=='admin' %}<form method='post'><input type='hidden' name='csrf' value='{{csrf}}'>{% if user.role=='admin' %}<label>معلم</label><select name='teacher_id' required>{% for t in teachers %}<option value='{{t.id}}'>{{t.full_name}}</option>{% endfor %}</select>{% endif %}<label>پایه</label><select name='grade'><option value='7'>هفتم</option><option value='8'>هشتم</option><option value='9'>نهم</option></select><label>درس (عیناً مطابق درس ثبت‌شده)</label><input name='subject' required><button>ساخت کانال</button></form>{% else %}<p>ناظم می‌تواند کانال‌ها را مشاهده کند.</p>{% endif %}</div><div class='card'><h2>فهرست کانال‌ها</h2>{% for r in rooms %}<p>پایه {{r.grade}} — {{r.subject}} | معلم: {{r.teacher_name}} <a class='btn' href='{{url_for("subject_room_page",room_id=r.id)}}'>ورود</a>{% if user.role=='admin' %}<a class='btn gray' href='{{url_for("set_subject_helper",room_id=r.id)}}'>انتخاب کمک‌دانش‌آموز</a>{% endif %}</p>{% else %}<p>کانالی ساخته نشده است.</p>{% endfor %}</div>""", subjects=subjects, rooms=rooms, teachers=teachers, csrf=session["csrf"])
+
+
+@app.route("/subject-room/<int:room_id>/helper", methods=["GET", "POST"])
+@login_required("admin")
+def set_subject_helper(room_id):
+    room = feature_room(room_id)
+    if not room: abort(404)
+    if request.method == "POST":
+        sid = request.form.get("student_id", type=int)
+        student = db().execute("SELECT id FROM users WHERE id=? AND role='student' AND grade=? AND disabled=0", (sid,room["grade"])).fetchone() if sid else None
+        if sid and not student:
+            flash("کمک‌دانش‌آموز باید حساب فعال و هم‌پایه داشته باشد.")
+        else:
+            db().execute("UPDATE subject_rooms SET helper_id=? WHERE id=?", (sid,room_id))
+            db().commit()
+            flash("کمک‌دانش‌آموز ذخیره شد.")
+            return redirect(url_for("subject_rooms_page"))
+    students = db().execute("SELECT id,full_name FROM users WHERE role='student' AND grade=? AND disabled=0 ORDER BY full_name", (room["grade"],)).fetchall()
+    return render("انتخاب کمک‌دانش‌آموز", """<div class='card'><h2>کانال {{room.subject}} — پایه {{room.grade}}</h2><form method='post'><input type='hidden' name='csrf' value='{{csrf}}'><label>کمک‌دانش‌آموز (اختیاری)</label><select name='student_id'><option value=''>بدون کمک‌دانش‌آموز</option>{% for s in students %}<option value='{{s.id}}' {% if room.helper_id==s.id %}selected{% endif %}>{{s.full_name}}</option>{% endfor %}</select><button>ذخیره</button></form></div>""", room=room, students=students, csrf=session["csrf"])
+
+
+@app.route("/subject-room/<int:room_id>", methods=["GET", "POST"])
+@login_required()
+def subject_room_page(room_id):
+    room = feature_room(room_id)
+    u = get_user()
+    if not room: abort(404)
+    if not feature_room_access(u, room): abort(403)
+    if request.method == "POST":
+        body = request.form.get("body", "").strip()[:2000]
+        if body:
+            db().execute("INSERT INTO subject_messages(room_id,user_id,body) VALUES(?,?,?)", (room_id,u["id"],body))
+            db().commit()
+        return redirect(url_for("subject_room_page",room_id=room_id))
+    messages = db().execute("SELECT m.body,m.created_at,u.full_name,u.role FROM subject_messages m JOIN users u ON u.id=m.user_id WHERE m.room_id=? ORDER BY m.id DESC LIMIT 100", (room_id,)).fetchall()
+    assignments = db().execute("SELECT * FROM assignments WHERE room_id=? ORDER BY id DESC", (room_id,)).fetchall()
+    can_assign = u["role"] in ("admin","supervisor") or (u["role"]=="teacher" and u["id"]==room["teacher_id"])
+    return render("کانال درسی", """<div class='hero'><h1>{{room.subject}} — پایه {{room.grade}}</h1><p>معلم: {{teacher_name}}</p></div><div class='card'><h2>گفت‌وگوی متنی</h2>{% for m in messages|reverse %}<p><b>{{m.full_name}}:</b> {{m.body}} <small class='muted'>{{m.created_at}}</small></p>{% else %}<p>هنوز پیامی نیست.</p>{% endfor %}<form method='post'><input type='hidden' name='csrf' value='{{csrf}}'><textarea name='body' maxlength='2000' required placeholder='پیام متنی...'></textarea><button>ارسال پیام</button></form><p class='muted'>این کانال فقط پیام متنی دارد؛ برای کمک‌دانش‌آموز امکان پیوست فایل وجود ندارد.</p></div><div class='card'><h2>تکالیف</h2>{% if can_assign %}<form method='post' action='{{url_for("create_assignment",room_id=room.id)}}'><input type='hidden' name='csrf' value='{{csrf}}'><label>عنوان</label><input name='title' required maxlength='150'><label>شرح تکلیف</label><textarea name='body' required></textarea><label>مهلت</label><input type='date' name='due_date'><button>ثبت تکلیف</button></form>{% endif %}{% for a in assignments %}<p><b>{{a.title}}</b> — {{a.due_date or 'بدون مهلت'}}<br>{{a.body}}</p>{% if user.role=='student' %}<form method='post' action='{{url_for("submit_assignment",assignment_id=a.id)}}'><input type='hidden' name='csrf' value='{{csrf}}'><textarea name='body' required placeholder='پاسخ تکلیف'></textarea><button>ارسال پاسخ</button></form>{% endif %}{% if can_assign %}<a class='btn gray' href='{{url_for("assignment_submissions",assignment_id=a.id)}}'>مشاهده پاسخ‌ها</a>{% endif %}<hr>{% endfor %}</div>""", room=room, teacher_name=db().execute("SELECT full_name FROM users WHERE id=?",(room["teacher_id"],)).fetchone()[0], messages=messages, assignments=assignments, can_assign=can_assign, csrf=session["csrf"])
+
+
+@app.post("/subject-room/<int:room_id>/assignment")
+@login_required("teacher","admin","supervisor")
+def create_assignment(room_id):
+    room=feature_room(room_id); u=get_user()
+    if not room or not feature_room_access(u,room): abort(403)
+    if u["role"]=="teacher" and u["id"]!=room["teacher_id"]: abort(403)
+    title=request.form.get("title","").strip()[:150]; body=request.form.get("body","").strip()[:5000]; due=request.form.get("due_date","").strip() or None
+    if not title or not body: flash("عنوان و شرح تکلیف الزامی است.")
+    else:
+        db().execute("INSERT INTO assignments(room_id,teacher_id,title,body,due_date) VALUES(?,?,?,?,?)",(room_id,u["id"],title,body,due));db().commit();flash("تکلیف ثبت شد.")
+    return redirect(url_for("subject_room_page",room_id=room_id))
+
+
+@app.post("/assignment/<int:assignment_id>/submit")
+@login_required("student")
+def submit_assignment(assignment_id):
+    u=get_user(); row=db().execute("SELECT a.id,r.grade,r.helper_id FROM assignments a JOIN subject_rooms r ON r.id=a.room_id WHERE a.id=?",(assignment_id,)).fetchone()
+    if not row or (u["grade"]!=row["grade"] and u["id"]!=row["helper_id"]): abort(403)
+    body=request.form.get("body","").strip()[:5000]
+    if not body: flash("پاسخ خالی است.")
+    else:
+        db().execute("INSERT INTO submissions(assignment_id,student_id,body) VALUES(?,?,?) ON CONFLICT(assignment_id,student_id) DO UPDATE SET body=excluded.body,created_at=CURRENT_TIMESTAMP",(assignment_id,u["id"],body));db().commit();flash("پاسخ تکلیف ثبت شد.")
+    return redirect(url_for("subject_room_page",room_id=db().execute("SELECT room_id FROM assignments WHERE id=?",(assignment_id,)).fetchone()[0]))
+
+
+@app.get("/assignment/<int:assignment_id>/submissions")
+@login_required("teacher","admin","supervisor")
+def assignment_submissions(assignment_id):
+    u=get_user(); row=db().execute("SELECT a.*,r.teacher_id FROM assignments a JOIN subject_rooms r ON r.id=a.room_id WHERE a.id=?",(assignment_id,)).fetchone()
+    if not row or (u["role"]=="teacher" and u["id"]!=row["teacher_id"]): abort(403)
+    rows=db().execute("SELECT s.body,s.created_at,u.full_name FROM submissions s JOIN users u ON u.id=s.student_id WHERE s.assignment_id=? ORDER BY s.created_at DESC",(assignment_id,)).fetchall()
+    return render("پاسخ‌های تکلیف", """<div class='card'><h2>{{a.title}}</h2>{% for x in rows %}<p><b>{{x.full_name}}</b> — {{x.created_at}}<br>{{x.body}}</p><hr>{% else %}<p>هنوز پاسخی ثبت نشده است.</p>{% endfor %}</div>""",a=row,rows=rows)
+
+
+@app.route("/messages", methods=["GET","POST"])
+@login_required()
+def private_messages():
+    u=get_user()
+    if request.method=="POST":
+        receiver=request.form.get("receiver_id",type=int); body=request.form.get("body","").strip()[:3000]
+        target=db().execute("SELECT id,role FROM users WHERE id=? AND disabled=0",(receiver,)).fetchone() if receiver else None
+        allowed=False
+        if target and body:
+            if u["role"] in ("admin","supervisor"):
+                allowed=target["role"] in ("teacher","student")
+            elif u["role"]=="teacher":
+                allowed=target["role"]=="student"
+            elif u["role"]=="student":
+                allowed=target["role"]=="teacher"
+        if allowed:
+            db().execute("INSERT INTO direct_messages(sender_id,receiver_id,body) VALUES(?,?,?)",(u["id"],receiver,body));db().commit();flash("پیام خصوصی ارسال شد.")
+        else: flash("گیرنده یا متن پیام معتبر نیست.")
+        return redirect(url_for("private_messages"))
+    if u["role"] in ("admin","supervisor"):
+        contacts=db().execute("SELECT id,full_name,role FROM users WHERE role IN ('teacher','student') AND disabled=0 ORDER BY full_name").fetchall()
+    elif u["role"]=="teacher":
+        contacts=db().execute("SELECT id,full_name,role FROM users WHERE role='student' AND disabled=0 ORDER BY full_name").fetchall()
+    elif u["role"]=="student":
+        contacts=db().execute("SELECT id,full_name,role FROM users WHERE role='teacher' AND disabled=0 ORDER BY full_name").fetchall()
+    else: contacts=[]
+    rows=db().execute("SELECT d.*,s.full_name sender_name,r.full_name receiver_name FROM direct_messages d JOIN users s ON s.id=d.sender_id JOIN users r ON r.id=d.receiver_id WHERE d.sender_id=? OR d.receiver_id=? ORDER BY d.id DESC LIMIT 100",(u["id"],u["id"])).fetchall()
+    return render("پیام خصوصی", """<div class='card'><h2>ارسال پیام خصوصی</h2><form method='post'><input type='hidden' name='csrf' value='{{csrf}}'><label>گیرنده</label><select name='receiver_id' required>{% for c in contacts %}<option value='{{c.id}}'>{{c.full_name}} — {{roles[c.role]}}</option>{% endfor %}</select><label>متن پیام</label><textarea name='body' maxlength='3000' required></textarea><button>ارسال</button></form></div><div class='card'><h2>پیام‌های شما</h2>{% for m in rows %}<p><b>{{m.sender_name}} ← {{m.receiver_name}}</b> — {{m.created_at}}<br>{{m.body}}</p><hr>{% else %}<p>پیامی ثبت نشده است.</p>{% endfor %}</div>""",contacts=contacts,rows=rows,csrf=session["csrf"],roles=ROLES)
+
+
+@app.route("/teacher/exam-question", methods=["GET","POST"])
+@login_required("teacher")
+def teacher_exam_question():
+    u=get_user()
+    if request.method=="POST":
+        grade=request.form.get("grade",type=int); subject=request.form.get("subject","").strip(); prompt=request.form.get("prompt","").strip(); opts=[x.strip() for x in request.form.get("options","").splitlines() if x.strip()]; ans=request.form.get("answer","").strip()
+        allowed=db().execute("SELECT 1 FROM teacher_subjects WHERE teacher_id=? AND grade=? AND subject=?",(u["id"],grade,subject)).fetchone()
+        if grade not in (7,8,9) or not allowed or not prompt or len(opts)<2 or ans not in opts:
+            flash("پایه و درس باید در فهرست درس‌های شما باشد و سؤال/گزینه‌ها کامل باشند.")
+        else:
+            db().execute("INSERT INTO school_questions(grade,subject,prompt,options,answer,explanation) VALUES(?,?,?,?,?,?)",(grade,subject,prompt,json.dumps(opts,ensure_ascii=False),ans,request.form.get("explanation","")[:1000]));db().commit();flash("سؤال آزمون ثبت شد.")
+        return redirect(url_for("teacher_exam_question"))
+    subjects=db().execute("SELECT grade,subject FROM teacher_subjects WHERE teacher_id=? ORDER BY grade,subject",(u["id"],)).fetchall()
+    return render("ثبت سؤال آزمون", """<div class='card'><h2>ثبت سؤال برای درس‌های خودتان</h2><form method='post'><input type='hidden' name='csrf' value='{{csrf}}'><label>پایه و درس</label><select name='grade_subject' id='gs' required>{% for s in subjects %}<option value='{{s.grade}}|{{s.subject}}'>پایه {{s.grade}} — {{s.subject}}</option>{% endfor %}</select><input type='hidden' name='grade' id='grade'><input type='hidden' name='subject' id='subject'><label>متن سؤال</label><textarea name='prompt' required></textarea><label>گزینه‌ها (هر خط یک گزینه)</label><textarea name='options' required></textarea><label>پاسخ درست (عین یکی از گزینه‌ها)</label><input name='answer' required><label>توضیح پاسخ</label><textarea name='explanation'></textarea><button>ثبت سؤال</button></form><script>function syncGS(){let v=document.getElementById('gs').value.split('|');document.getElementById('grade').value=v[0]||'';document.getElementById('subject').value=v.slice(1).join('|')}document.getElementById('gs').addEventListener('change',syncGS);syncGS();</script>{% if not subjects %}<p>ابتدا در بخش «درس‌های من» درس اضافه کنید.</p>{% endif %}</div>""",subjects=subjects,csrf=session["csrf"])
+
+
+@app.post("/users/<int:user_id>/disable")
+@login_required("admin")
+def disable_user(user_id):
+    if user_id == get_user()["id"]:
+        flash("نمی‌توانی حساب خودت را غیرفعال کنی.")
+    else:
+        db().execute("UPDATE users SET disabled=1 WHERE id=? AND role!='admin'",(user_id,));db().commit();flash("حساب غیرفعال شد؛ سوابق آموزشی حفظ شدند.")
+    return redirect(url_for("users"))
+
+
+@app.post("/users/<int:user_id>/enable")
+@login_required("admin")
+def enable_user(user_id):
+    db().execute("UPDATE users SET disabled=0 WHERE id=?",(user_id,));db().commit();flash("حساب فعال شد.")
+    return redirect(url_for("users"))
+
+
 # ---------------- خطاها و شروع ----------------
 
 @app.errorhandler(403)
@@ -1034,6 +1323,7 @@ def not_found(error):
 
 # Initialize schema for both `python school.py` and Gunicorn imports.
 init_db()
+init_features_db()
 
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", "8000"))
